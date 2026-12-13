@@ -8,6 +8,7 @@ GEMLY AI — مساعد ألعاب (Streamlit + Gemini)
 import html
 import io
 import os
+import random
 import time
 
 import streamlit as st
@@ -16,12 +17,25 @@ from google.genai import errors, types
 from PIL import Image
 
 # ======================= إعدادات =======================
-# لو جوجل نزّلت موديل أحدث، غيّر الاسم من السطر ده وبس
-MODEL_NAME = "gemini-3.8-flash"
+# لو جوجل نزّلت موديل أحدث، غيّر الاسم من السطرين دول وبس
+MODEL_NAME = "gemini-3.8-flash"        # الموديل الأساسي
+FALLBACK_MODEL = "gemini-3.6-flash"    # لو الأساسي زحم أو وقع، بنروح على ده
 
-MAX_HISTORY = 20        # أقصى عدد رسايل قديمة بتتبعت مع كل سؤال
-MAX_IMAGE_SIDE = 1400   # أقصى طول للصورة بالبكسل
-KEEP_IMAGES = 2         # عدد الرسايل القديمة اللي بتفضل شايلة صورها
+# جوجل بترجّع 503 UNAVAILABLE وقت الزحمة، فبنستنى شوية ونحاول تاني بدل ما نسيب الشاشة واقفة
+RETRY_ATTEMPTS = 3        # عدد المحاولات على كل موديل
+RETRY_BASE_SECONDS = 1.0  # أول انتظار، وبعده بيتضاعف (1s, 2s, 4s) + عشوائية صغيرة
+
+MAX_HISTORY = 20        # أقصى عدد رسايل قديمة بتتبعت مع كل سؤال (نص بس)
+MAX_IMAGE_SIDE = 1400   # أقصى طول للصورة بالبكسل (بتتصغّر مرة واحدة وقت الإضافة)
+
+# ===== السرعة =====
+# 3.8 Flash افتراضيًا بيفكر على MEDIUM، وده اللي كان بيخلي كل رد ياخد دقيقتين.
+# الأزرار الخفيفة والدردشة: تفكير LOW + سقف للرد. الحكاوي ولقطات الشاشة: MEDIUM زي ما هو.
+THINK_FAST = "low"
+THINK_DEEP = "medium"
+DEEP_MODES = {"lore", "bios", "world", "level"}
+MAX_TOKENS_FAST = 2000
+MAX_TOKENS_DEEP = 8192
 
 st.set_page_config(
     page_title="GEMLY HUB",
@@ -545,28 +559,28 @@ LTR_CSS = """<style>
 EXTRA = {
     "English": dict(cleared="Chat cleared. Fresh start.", thinking="GEMLY is thinking...",
                     testing="Testing the connection...", test_ok="Connection works · {model} · {ms} ms",
-                    test_fail="Connection failed."),
+                    test_fail="Connection failed.", retrying="Google is busy right now. Retrying in {s}s (attempt {n}/{total})...", switching="Switching to the backup model...", on_backup="Answered with the backup model, because the main one was busy.", err_busy="Google's model is very busy right now and did not answer even after a few tries. Wait a minute and press try again. Nothing is wrong with your key."),
     "العربية": dict(cleared="المحادثة اتمسحت. نبدأ من جديد.", thinking="GEMLY بيفكر...",
                     testing="بجرّب الاتصال...", test_ok="الاتصال تمام · {model} · {ms} م.ث",
-                    test_fail="الاتصال فشل."),
+                    test_fail="الاتصال فشل.", retrying="جوجل مزحومة دلوقتي. بحاول تاني بعد {s} ثانية (محاولة {n} من {total})...", switching="بحوّل على موديل احتياطي...", on_backup="الرد جه من الموديل الاحتياطي، لأن الأساسي كان مزحوم.", err_busy="موديل جوجل مزحوم جدًا دلوقتي ومردّش حتى بعد كام محاولة. استنى دقيقة ودوس «جرب تاني». مفيش أي مشكلة في المفتاح بتاعك."),
     "Deutsch": dict(cleared="Chat gelöscht. Neuer Anfang.", thinking="GEMLY denkt nach...",
                     testing="Verbindung wird getestet...", test_ok="Verbindung ok · {model} · {ms} ms",
-                    test_fail="Verbindung fehlgeschlagen."),
+                    test_fail="Verbindung fehlgeschlagen.", retrying="Google ist gerade ausgelastet. Neuer Versuch in {s} s (Versuch {n}/{total})...", switching="Wechsle auf das Ausweichmodell...", on_backup="Antwort vom Ausweichmodell, weil das Hauptmodell ausgelastet war.", err_busy="Googles Modell ist gerade stark ausgelastet und hat auch nach mehreren Versuchen nicht geantwortet. Warte eine Minute und drück erneut auf Wiederholen. Mit deinem Schlüssel ist alles in Ordnung."),
     "Français": dict(cleared="Discussion effacée. On repart.", thinking="GEMLY réfléchit...",
                      testing="Test de la connexion...", test_ok="Connexion OK · {model} · {ms} ms",
-                     test_fail="Connexion échouée."),
+                     test_fail="Connexion échouée.", retrying="Google est saturé en ce moment. Nouvel essai dans {s} s (tentative {n}/{total})...", switching="Je passe au modèle de secours...", on_backup="Réponse du modèle de secours, le principal était saturé.", err_busy="Le modèle de Google est très sollicité et il ne répond pas, même après plusieurs essais. Attends une minute et appuie sur Réessayer. Ta clé fonctionne très bien."),
     "日本語": dict(cleared="会話を消去しました。", thinking="GEMLYが考えています...",
                    testing="接続を確認中...", test_ok="接続OK · {model} · {ms} ms",
-                   test_fail="接続に失敗しました。"),
+                   test_fail="接続に失敗しました。", retrying="Google が混み合っています。{s} 秒後に再試行します（{n}/{total}）...", switching="予備のモデルに切り替えます...", on_backup="メインのモデルが混んでいたため、予備のモデルで回答しました。", err_busy="Google のモデルが非常に混み合っていて、数回試しても応答がありませんでした。1分ほど待ってから再試行してください。キーは問題ありません。"),
     "中文": dict(cleared="对话已清空，重新开始。", thinking="GEMLY 正在思考...",
                  testing="正在测试连接...", test_ok="连接正常 · {model} · {ms} ms",
-                 test_fail="连接失败。"),
+                 test_fail="连接失败。", retrying="Google 现在很忙，{s} 秒后重试（第 {n}/{total} 次）...", switching="正在切换到备用模型...", on_backup="主模型繁忙，这次回答来自备用模型。", err_busy="Google 的模型现在非常繁忙，试了几次都没有回应。等一分钟再点重试。你的密钥没有问题。"),
     "Русский": dict(cleared="Чат очищен. Начинаем заново.", thinking="GEMLY думает...",
                     testing="Проверяю связь...", test_ok="Связь есть · {model} · {ms} мс",
-                    test_fail="Связь не удалась."),
+                    test_fail="Связь не удалась.", retrying="У Google сейчас высокая нагрузка. Повтор через {s} с (попытка {n}/{total})...", switching="Переключаюсь на запасную модель...", on_backup="Ответ от запасной модели: основная была перегружена.", err_busy="Модель Google сильно перегружена и не ответила даже после нескольких попыток. Подожди минуту и нажми «Ещё раз». С ключом всё в порядке."),
     "Português": dict(cleared="Conversa limpa. Começamos de novo.", thinking="O GEMLY está a pensar...",
                       testing="A testar a ligação...", test_ok="Ligação OK · {model} · {ms} ms",
-                      test_fail="A ligação falhou."),
+                      test_fail="A ligação falhou.", retrying="A Google está sobrecarregada agora. Nova tentativa em {s} s ({n}/{total})...", switching="A mudar para o modelo de reserva...", on_backup="Resposta do modelo de reserva, o principal estava sobrecarregado.", err_busy="O modelo da Google está muito sobrecarregado e não respondeu mesmo após várias tentativas. Espera um minuto e clica em Tentar de novo. A tua chave está boa."),
 }
 for _lang, _extra in EXTRA.items():
     L[_lang].update(_extra)
@@ -611,6 +625,8 @@ if "test_result" not in st.session_state:
     st.session_state.test_result = None
 if "flash" not in st.session_state:
     st.session_state.flash = None
+if "search_off" not in st.session_state:
+    st.session_state.search_off = False   # لو البحث مش شغال على المفتاح، منحاولش تاني
 
 
 # ======================= دوال مساعدة =======================
@@ -627,43 +643,43 @@ def shrink_image(data, mime):
 
 
 def image_parts(images):
-    """بتحوّل الصور اللي في الرسالة لـ parts يفهمها Gemini."""
-    parts = []
-    for _name, data, mime in images or []:
-        small, small_mime = shrink_image(data, mime)
-        parts.append(types.Part.from_bytes(data=small, mime_type=small_mime))
-    return parts
+    """بتحوّل الصور اللي في الرسالة لـ parts يفهمها Gemini.
+    الصورة بتتصغّر مرة واحدة وقت ما تتضاف، فمفيش تصغير تاني هنا."""
+    return [types.Part.from_bytes(data=data, mime_type=mime)
+            for _name, data, mime in images or []]
 
 
 def build_history(messages):
-    """بتحوّل الرسايل القديمة لشكل يفهمه الموديل، علشان يفتكر المحادثة."""
+    """بتحوّل الرسايل القديمة لشكل يفهمه الموديل، علشان يفتكر المحادثة.
+
+    الصور القديمة مش بتتبعت تاني: الموديل قراها مرة وكتب ردّه عنها بالنص،
+    فإعادة رفعها مع كل سؤال كانت بتخلي كل رد أبطأ من غير أي فايدة.
+    """
     history = []
-    total = len(messages)
-    for i, msg in enumerate(messages):
-        if msg.get("notice"):
+    for msg in messages:
+        if msg.get("notice") or not msg.get("content"):
             continue
-        parts = []
-        if total - i <= KEEP_IMAGES * 2:
-            parts = image_parts(msg.get("images", []))
-        if msg.get("content"):
-            parts.append(types.Part.from_text(text=msg["content"]))
-        if not parts:
-            continue
+        parts = [types.Part.from_text(text=msg["content"])]
         role = "user" if msg["role"] == "user" else "model"
         if history and history[-1].role == role:
             history[-1].parts.extend(parts)      # دمج الأدوار المتكررة
         else:
             history.append(types.Content(role=role, parts=parts))
+    history = history[-MAX_HISTORY:]
     while history and history[0].role != "user":
         history.pop(0)
-    return history[-MAX_HISTORY:]
+    return history
 
 
-def build_system_prompt(t, spoiler_idx, game, mode):
+def build_system_prompt(t, spoiler_idx, game, mode, auto=False):
     """التعليمات اللي الموديل بيمشي عليها (الشخصية + قواعد الحرق + اللغات)."""
+    # الأزرار بتكتب الطلب بالإنجليزي بدل اللاعب، فبنقول للموديل يرد بلغة الواجهة
+    auto_note = ""
+    if auto:
+        auto_note = f" This request came from a button in the app, not typed by the player, so answer in {t['reply']}."
     return f"""You are GEMLY AI: a gaming lore expert and PC hardware specialist. Current year: 2026. Today is {time.strftime('%Y-%m-%d')}.
 
-LANGUAGE: reply in {t['reply']}, always, even if the player writes in another language. Interface language: {t['nav_lang']}.
+LANGUAGE: reply in the language the player actually wrote in. Arabic in, Arabic out, even when the interface is set to another language. When the message has no words of its own (a bare screenshot) or came from a button, reply in the interface language: {t['reply']}.{auto_note}
 
 SPOILER RULE: {SPOILER_RULES[spoiler_idx]}
 
@@ -699,6 +715,95 @@ def get_api_key():
     return key_from_config() or (st.session_state.get("typed_key") or "").strip() or None
 
 
+@st.cache_resource(show_spinner=False)
+def get_client(api_key):
+    """عميل واحد بيتعاد استخدامه، بدل ما نفتح اتصال جديد مع جوجل كل رد."""
+    return genai.Client(api_key=api_key)
+
+
+def thinking_config(level):
+    """إعداد التفكير، ولو نسخة الـ SDK مش بتعرفه بنكمل من غيره."""
+    try:
+        return types.ThinkingConfig(thinking_level=level)
+    except Exception:
+        return None
+
+
+def make_config(t, spoiler_idx, game, mode, auto=False):
+    """إعدادات الطلب: الشخصية + مستوى التفكير + سقف طول الرد."""
+    deep = mode in DEEP_MODES
+    cfg = types.GenerateContentConfig(
+        system_instruction=build_system_prompt(t, spoiler_idx, game, mode, auto),
+        max_output_tokens=MAX_TOKENS_DEEP if deep else MAX_TOKENS_FAST,
+    )
+    tc = thinking_config(THINK_DEEP if deep else THINK_FAST)
+    if tc is not None:
+        cfg.thinking_config = tc
+    return cfg
+
+
+def _retryable(exc):
+    """أخطاء جوجل المؤقتة: زحمة أو الموديل مش متاح دلوقتي."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code in (429, 500, 502, 503, 504):
+        return True
+    blob = f"{getattr(exc, 'status', '')} {getattr(exc, 'message', '')}".lower()
+    return any(word in blob for word in
+               ("unavailable", "high demand", "overloaded", "resource_exhausted",
+                "try again", "deadline"))
+
+
+def run_generation(client, cfg, history, parts, t, on_status, on_text):
+    """بتبعت الطلب، وبتعيد المحاولة لو جوجل زحمت، وبتنقل على الموديل الاحتياطي لو لزم.
+
+    بترجّع (النص, الموديل اللي رد, اتستخدم بحث؟). بترفع APIError لو كل المحاولات فشلت.
+    """
+    models = [MODEL_NAME]
+    if FALLBACK_MODEL and FALLBACK_MODEL != MODEL_NAME:
+        models.append(FALLBACK_MODEL)
+
+    busy = None
+    for mi, model in enumerate(models):
+        if mi:
+            on_status(t["switching"])
+        for attempt in range(RETRY_ATTEMPTS):
+            text = ""
+            grounded = False
+            try:
+                chat = client.chats.create(model=model, history=history, config=cfg)
+                for chunk in chat.send_message_stream(parts):
+                    try:
+                        if chunk.candidates and chunk.candidates[0].grounding_metadata:
+                            grounded = True
+                    except Exception:
+                        pass
+                    try:
+                        piece = chunk.text or ""
+                    except Exception:
+                        piece = ""
+                    if piece:
+                        text += piece
+                        on_text(text)
+                return text, model, grounded
+            except errors.APIError as e:
+                if not _retryable(e):
+                    if cfg.tools is not None and not text:
+                        # البحث مش متاح على المفتاح ده: بنكمل من غيره وبنفتكرها
+                        cfg.tools = None
+                        st.session_state.search_off = True
+                        continue
+                    raise
+                busy = e
+                if mi == len(models) - 1 and attempt == RETRY_ATTEMPTS - 1:
+                    break
+                wait = RETRY_BASE_SECONDS * (2 ** attempt) + random.uniform(0, 0.9)
+                on_status(t["retrying"].format(s=int(wait + 0.5), n=attempt + 1,
+                                               total=RETRY_ATTEMPTS))
+                time.sleep(wait)
+    raise busy if busy is not None else errors.APIError(
+        500, {"error": {"code": 500, "status": "UNKNOWN", "message": "no answer"}})
+
+
 def error_title(t, exc):
     """بيترجم خطأ جوجل لسبب واضح باللغة اللي اختارها."""
     code = getattr(exc, "code", None)
@@ -712,6 +817,8 @@ def error_title(t, exc):
         return t["err_404"]
     if code == 429:
         return t["err_429"]
+    if isinstance(code, int) and code in (502, 503, 504):
+        return t["err_busy"]      # جوجل زحمت، مش المفتاح
     if isinstance(code, int) and code >= 500:
         return t["err_5xx"]
     if code is None and ("timeout" in low or "connect" in low or "network" in low or "dns" in low):
@@ -719,14 +826,19 @@ def error_title(t, exc):
     return t["err_other"]
 
 
-def queue(mode=None, text=None, chip=None, images=None):
+def queue(mode=None, text=None, chip=None, images=None, auto=False):
     """بتضيف طلبك للمحادثة وتخلي الصفحة تولّد الرد."""
+    prepared = []                      # الصورة بتتصغّر هنا مرة واحدة وخلاص
+    for _name, _data, _mime in images or []:
+        _small, _small_mime = shrink_image(_data, _mime)
+        prepared.append((_name, _small, _small_mime))
     st.session_state.messages.append({
         "role": "user",
         "content": text,
         "display": chip or text,
-        "images": images or [],
+        "images": prepared,
         "mode": mode,
+        "auto": auto,        # true = الطلب من زرار في التطبيق، مش مكتوب بإيد اللاعب
     })
     st.session_state.pending = True
     st.session_state.failure = None
@@ -737,6 +849,7 @@ def produce_answer(t, spoiler_idx, game):
     """بتبعت المحادثة للموديل وبتعرض الرد — أو سبب واضح لو حصلت مشكلة."""
     st.session_state.failure = None
     last = st.session_state.messages[-1]
+    mode = last.get("mode")
 
     api_key = get_api_key()
     if not api_key:
@@ -746,75 +859,76 @@ def produce_answer(t, spoiler_idx, game):
         return
 
     text = ""
-    used_search = False
+    grounded = False
+    model_used = MODEL_NAME
+    status = None
+    placeholder = None
     try:
-        with st.spinner(t["thinking"]):
-            client = genai.Client(api_key=api_key)
-            cfg = types.GenerateContentConfig(
-                system_instruction=build_system_prompt(t, spoiler_idx, game, last.get("mode")),
-            )
-            wants_search = last.get("mode") == "news"
-            if wants_search:
-                cfg.tools = [types.Tool(google_search=types.GoogleSearch())]
+        client = get_client(api_key)
+        cfg = make_config(t, spoiler_idx, game, mode, bool(last.get("auto")))
+        if mode == "news" and not st.session_state.get("search_off"):
+            cfg.tools = [types.Tool(google_search=types.GoogleSearch())]
 
-            chat = client.chats.create(
-                model=MODEL_NAME,
-                history=build_history(st.session_state.messages[:-1]),
-                config=cfg,
-            )
-            parts = image_parts(last.get("images", []))
-            if last.get("content"):
-                parts.append(types.Part.from_text(text=last["content"]))
-            if not parts:
-                parts = [types.Part.from_text(text="Hi")]
-            try:
-                response = chat.send_message(parts)
-                used_search = wants_search
-            except errors.APIError:
-                if not wants_search:
-                    raise
-                # البحث مش متاح على المفتاح ده؟ بنكمل من غير بحث
-                cfg.tools = None
-                chat = client.chats.create(
-                    model=MODEL_NAME,
-                    history=build_history(st.session_state.messages[:-1]),
-                    config=cfg,
-                )
-                response = chat.send_message(parts)
+        parts = image_parts(last.get("images", []))
+        if last.get("content"):
+            parts.append(types.Part.from_text(text=last["content"]))
+        if not parts:
+            parts = [types.Part.from_text(text="Hi")]
 
-            text = (response.text or "").strip()
-            grounded = False
-            if used_search:
-                try:
-                    grounded = bool(response.candidates[0].grounding_metadata)
-                except Exception:
-                    grounded = False
+        history = build_history(st.session_state.messages[:-1])
+
+        # الرد بيتكتب على الشاشة حرف بحرف، وسطر الحالة بيقول لو بنحاول تاني
+        with st.chat_message("assistant", avatar="💎"):
+            status = st.empty()
+            placeholder = st.empty()
+            status.markdown(f"*{t['thinking']}*")
+            drawn = [0.0]
+
+            def on_status(line):
+                status.markdown(f"*{line}*")
+
+            def on_text(acc):
+                now = time.monotonic()
+                if now - drawn[0] > 0.12:
+                    drawn[0] = now
+                    status.empty()
+                    placeholder.markdown(acc + " ▍")
+
+            text, model_used, grounded = run_generation(
+                client, cfg, history, parts, t, on_status, on_text,
+            )
+            status.empty()
+            placeholder.markdown(text or f"*{t['thinking']}*")
+            if model_used != MODEL_NAME:
+                st.caption("⚡ " + t["on_backup"])
+            if grounded:
+                st.caption("🌐 " + t["source_live"])
 
         if not text:
-            reason = "unknown"
-            try:
-                if response.candidates:
-                    reason = str(response.candidates[0].finish_reason)
-            except Exception:
-                pass
+            if placeholder is not None:
+                placeholder.empty()
             st.session_state.failure = {
-                "title": t["err_empty"], "detail": reason, "raw": reason,
+                "title": t["err_empty"], "detail": "empty answer", "raw": "empty answer",
             }
             return
 
-        with st.chat_message("assistant", avatar="💎"):
-            st.markdown(text)
-            if grounded:
-                st.caption("🌐 " + t["source_live"])
         st.session_state.messages.append({"role": "assistant", "content": text, "images": []})
 
     except errors.APIError as e:
+        if status is not None:
+            status.empty()
+        if placeholder is not None and not text:
+            placeholder.empty()
         st.session_state.failure = {
             "title": error_title(t, e),
             "detail": f"{getattr(e, 'code', '')} · {getattr(e, 'status', '')}",
             "raw": f"{getattr(e, 'code', '')} {getattr(e, 'status', '')}\n{getattr(e, 'message', e)}",
         }
     except Exception as e:
+        if status is not None:
+            status.empty()
+        if placeholder is not None and not text:
+            placeholder.empty()
         st.session_state.failure = {
             "title": error_title(t, e),
             "detail": type(e).__name__,
@@ -838,11 +952,14 @@ def test_connection(t):
         return False, t["key_missing"]
     started = time.time()
     try:
-        client = genai.Client(api_key=key)
+        client = get_client(key)
         client.models.generate_content(
             model=MODEL_NAME,
             contents="Say ok",
-            config=types.GenerateContentConfig(max_output_tokens=16),
+            config=types.GenerateContentConfig(
+                max_output_tokens=64,
+                thinking_config=thinking_config(THINK_FAST),
+            ),
         )
         ms = int((time.time() - started) * 1000)
         return True, t["test_ok"].format(model=MODEL_NAME, ms=ms)
@@ -889,7 +1006,7 @@ with st.sidebar:
     for _mode, _label in MODE_BUTTONS:
         if st.button(t[_label], key=f"btn_{_mode}", use_container_width=True):
             _prompt = MODE_PROMPTS[_mode].format(game=(game or "").strip() or "the game I'm playing")
-            queue(_mode, _prompt, chip=t[_label])
+            queue(_mode, _prompt, chip=t[_label], auto=True)
 
     st.markdown(f"<div class='side-sec'><b></b><span>{t['sec_hw']}</span><i></i></div>", unsafe_allow_html=True)
     gpu = st.text_input(t["gpu_label"], label_visibility="collapsed", key="gpu_input", help=t["gpu_help"])
@@ -897,7 +1014,8 @@ with st.sidebar:
         if not (gpu or "").strip():
             queue_notice(t["gpu_need"])
         else:
-            queue("hardware", MODE_PROMPTS["hardware"].format(gpu=gpu.strip()), chip=t["btn_fps"])
+            queue("hardware", MODE_PROMPTS["hardware"].format(gpu=gpu.strip()),
+                  chip=t["btn_fps"], auto=True)
 
     st.markdown(f"<div class='side-sec'><b></b><span>{t['sec_tools']}</span><i></i></div>", unsafe_allow_html=True)
     if st.button(t["btn_clear"], key="btn_clear", use_container_width=True):
